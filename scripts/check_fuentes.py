@@ -4,6 +4,11 @@ Lee .claude-plugin/marketplace.json, baja los SKILL.md de cada plugin desde
 GitHub, extrae las URLs y le pega a cada una. Escribe un reporte en Markdown y
 sale con código 1 si alguna fuente está rota.
 
+Rota es lo que falla igual desde cualquier lado: 404, certificado vencido, dominio
+que no existe, JSON inválido. Un timeout o un 5xx no alcanza: varios .gob.ar les
+fallan a los servidores de GitHub y andan bien para el resto. Esos van aparte en el
+reporte, para probar a mano, y no abren issue.
+
 Uso: python scripts/check_fuentes.py [--reporte reporte.md]
 Solo usa la biblioteca estándar. Si existe GITHUB_TOKEN, lo usa para la API.
 """
@@ -13,6 +18,7 @@ import json
 import os
 import re
 import socket
+import ssl
 import sys
 import time
 import urllib.error
@@ -66,9 +72,16 @@ def urls_de(texto):
     return vistas
 
 
+def falla_segura(razon):
+    """True si el error no depende de desde dónde se pregunta."""
+    if isinstance(razon, ssl.SSLCertVerificationError):
+        return True
+    return isinstance(razon, socket.gaierror) and razon.errno != socket.EAI_AGAIN
+
+
 def probar(url, timeout=TIMEOUT):
-    """Devuelve (estado, detalle). estado: ok | bloqueada | rota."""
-    ultimo = None
+    """Devuelve (estado, detalle). estado: ok | bloqueada | rota | sin_confirmar."""
+    estado = ultimo = None
     for _ in range(2):  # un reintento: los sitios .gob.ar a veces tardan
         req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
         try:
@@ -87,13 +100,14 @@ def probar(url, timeout=TIMEOUT):
                 # Anti-bots (Imperva, Cloudflare): el sitio existe pero un agente
                 # no lo puede leer. Avisamos aparte, no lo contamos como roto.
                 return "bloqueada", str(e.code)
-            ultimo = str(e.code)
             if e.code < 500:
-                break
+                return "rota", str(e.code)
+            estado, ultimo = "sin_confirmar", str(e.code)
         except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError) as e:
             razon = getattr(e, "reason", e)
+            estado = "rota" if falla_segura(razon) else "sin_confirmar"
             ultimo = f"sin respuesta ({razon})"
-    return "rota", ultimo
+    return estado, ultimo
 
 
 def main():
@@ -114,16 +128,15 @@ def main():
     with ThreadPoolExecutor(max_workers=8) as pool:
         resultados = dict(zip(usos, pool.map(probar, usos)))
 
-    # Segunda pasada para las que no respondieron: algunos .gob.ar cortan un rato
-    # las conexiones desde los servidores de GitHub. Solo cuenta como rota si
-    # tampoco responde medio minuto después y con más paciencia.
-    sin_respuesta = [u for u, (e, d) in resultados.items() if e == "rota" and d.startswith("sin respuesta")]
-    if sin_respuesta:
+    # Segunda pasada, medio minuto después y con más paciencia, para las que
+    # dieron timeout o 5xx: algunos .gob.ar cortan un rato las conexiones.
+    dudosas = [u for u, (e, _) in resultados.items() if e == "sin_confirmar"]
+    if dudosas:
         time.sleep(30)
-        for u in sin_respuesta:
-            resultados[u] = probar(u, timeout=60)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            resultados.update(zip(dudosas, pool.map(lambda u: probar(u, timeout=60), dudosas)))
 
-    por_estado = {"rota": [], "bloqueada": [], "ok": []}
+    por_estado = {"rota": [], "sin_confirmar": [], "bloqueada": [], "ok": []}
     for u, (estado, detalle) in sorted(resultados.items()):
         por_estado[estado].append((u, detalle))
 
@@ -131,10 +144,12 @@ def main():
         "# Chequeo de fuentes",
         "",
         f"{len(usos)} URLs en los SKILL.md: {len(por_estado['ok'])} ok, "
-        f"{len(por_estado['rota'])} rotas, {len(por_estado['bloqueada'])} bloqueadas para agentes.",
+        f"{len(por_estado['rota'])} rotas, {len(por_estado['sin_confirmar'])} sin confirmar, "
+        f"{len(por_estado['bloqueada'])} bloqueadas para agentes.",
     ]
     titulos = {
         "rota": "Rotas (arreglar: el agente le da al usuario un dato o link que no anda)",
+        "sin_confirmar": "Sin confirmar (no le responden a GitHub; probar a mano antes de tocar nada)",
         "bloqueada": "Bloqueadas para agentes (el sitio existe pero devuelve 401/403/429; buscar otra fuente para WebFetch)",
     }
     for estado, titulo in titulos.items():
